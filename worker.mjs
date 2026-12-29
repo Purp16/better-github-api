@@ -70,7 +70,8 @@ function selectToken(secret) {
   try {
     const list = JSON.parse(secret)
     if (!Array.isArray(list)) return undefined
-    const tokens = [...new Set(list.filter(token => typeof token === 'string' && /^github_pat_[a-zA-Z0-9_]+$/.test(token)))]
+    const tokens = [...new Set(list.filter(token => typeof token === 'string' &&
+      /^(?:github_pat_[a-zA-Z0-9_]+|gh[pousr]_[a-zA-Z0-9_]+)$/.test(token)))]
     if (tokens.length) return tokens[tokenOffset++ % tokens.length]
   } catch {
     // A missing or malformed secret leaves anonymous access enabled.
@@ -225,7 +226,8 @@ async function repository(base, parts, ctx) {
   if (action === 'version') return new Response(version, { headers })
   if (action === 'source') {
     if (!ctx.request) return Response.redirect(source)
-    return fetch(source, { method: ctx.request.method, headers: downloadHeaders(ctx.request) })
+    const response = await fetch(source, { method: ctx.request.method, headers: downloadHeaders(ctx.request) })
+    return publicResponse(response, ctx.request.method === 'HEAD')
   }
   const files = assets.map(({ name, size, browser_download_url }) => {
     const file = { name, size, browser_download_url }
@@ -235,8 +237,15 @@ async function repository(base, parts, ctx) {
   if (action === 'info') return json({ version, source, assets: files, log })
   if (action === 'assets') return json(files)
   const [, include, exclude, start, end] = (action || ctx.defaultFilter || '').split('&')
-  const includePattern = !action && ctx.defaultFilter && include ? new RegExp(include) : null
-  const excludePattern = !action && ctx.defaultFilter && exclude ? new RegExp(exclude) : null
+  const regexFilter = ctx.legacy || (!action && ctx.defaultFilter)
+  let includePattern = null
+  let excludePattern = null
+  try {
+    if (regexFilter && include) includePattern = new RegExp(include)
+    if (regexFilter && exclude) excludePattern = new RegExp(exclude)
+  } catch {
+    return error('Invalid asset filter', 400)
+  }
   const matches = files.filter(({ name }) => (!include || (includePattern ? includePattern.test(name) : name.includes(include))) &&
     (!exclude || !(excludePattern ? excludePattern.test(name) : name.includes(exclude))) && (!start || name.startsWith(start)) && (!end || name.endsWith(end)))
   if (matches.length !== 1) return error('Expected one asset, found ' + matches.length + '. See /assets')
@@ -254,12 +263,22 @@ async function repository(base, parts, ctx) {
 const assetCacheMaxBytes = 64 * 1024 * 1024
 const assetCacheMaxAge = 3600
 
-function assetResponse(response, status, head = false) {
+function publicResponse(response, head = false) {
   const responseHeaders = new Headers(response.headers)
-  responseHeaders.set('X-Asset-Cache', status)
+  responseHeaders.set('Access-Control-Allow-Origin', '*')
+  responseHeaders.set('Access-Control-Expose-Headers', '*')
+  responseHeaders.delete('content-security-policy')
+  responseHeaders.delete('content-security-policy-report-only')
+  responseHeaders.delete('clear-site-data')
   return new Response(head ? null : response.body, {
     status: response.status, statusText: response.statusText, headers: responseHeaders
   })
+}
+
+function assetResponse(response, status, head = false) {
+  const result = publicResponse(response, head)
+  result.headers.set('X-Asset-Cache', status)
+  return result
 }
 
 async function downloadAsset(request, url, upstream, rangeHeaders, ctx) {
@@ -328,15 +347,18 @@ export default {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers })
     if (!['GET', 'HEAD'].includes(request.method)) return error('GET or HEAD required', 405)
     const url = new URL(request.url)
-    if (url.pathname === '/') return Response.redirect('https://github.com/Purp16/better-github-api')
+    if (url.pathname === '/') {
+      return Response.redirect(env.LEGACY_API === '1' ? 'https://upup.cool' : 'https://github.com/Purp16/better-github-api')
+    }
     const [prefix, owner, repo, ...parts] = url.pathname.slice(1).replace(/[/]$/, '').split('/')
     try {
       const api = {
         origin: url.origin, tokens: env.GITHUB_TOKENS, mirror: env.RELEASE_MIRROR === '1',
-        waitUntil: task => ctx.waitUntil(task)
+        legacy: env.LEGACY_API === '1', waitUntil: task => ctx.waitUntil(task)
       }
       if (prefix === 'repo' && validSegment(owner) && validSegment(repo)) {
-        return await repository(owner + '/' + repo, parts.map(decodeURIComponent), api)
+        const repositoryContext = api.legacy ? { ...api, request } : api
+        return await repository(owner + '/' + repo, parts.map(decodeURIComponent), repositoryContext)
       }
       if (prefix === 'get') {
         const [key, ...aliasParts] = url.pathname.slice(5).replace(/[/]$/, '').split('/').map(decodeURIComponent)

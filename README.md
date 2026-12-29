@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://api.okk.cool"><img alt="在线服务 api.okk.cool" src="https://img.shields.io/badge/Live-api.okk.cool-2563eb?style=flat-square"></a>
+  <a href="https://api.upup.cool"><img alt="兼容域名 api.upup.cool" src="https://img.shields.io/badge/Live-api.upup.cool-0ea5e9?style=flat-square"></a>
   <a href="https://workers.cloudflare.com/"><img alt="Cloudflare Workers" src="https://img.shields.io/badge/Cloudflare-Workers-F38020?style=flat-square&amp;logo=cloudflare&amp;logoColor=white"></a>
   <a href="https://github.com/Purp16/better-github-api/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/Purp16/better-github-api?style=flat-square"></a>
   <a href="https://github.com/Purp16/better-github-api/forks"><img alt="GitHub forks" src="https://img.shields.io/github/forks/Purp16/better-github-api?style=flat-square"></a>
@@ -14,7 +15,7 @@
   <a href="#在线接口">在线接口</a> · <a href="#下载别名">下载别名</a> · <a href="#缓存和响应">缓存</a> · <a href="#本地运行和部署">部署</a>
 </p>
 
-为软件下载页、自动更新器和安装脚本提供稳定的 GitHub 分发入口。按文件名选出需要的 ZIP 或安装包，发布新版本后同一个下载别名继续指向最新版。也可浏览 Release 镜像、查看附件并复制下载链接。服务可部署在 Cloudflare Workers Free 上。
+为软件下载页、自动更新器和安装脚本提供稳定的 GitHub 分发入口。按文件名选出需要的 ZIP 或安装包，发布新版本后同一个下载别名继续指向最新版。也可浏览 Release 镜像、查看附件并复制下载链接。服务可部署在 Cloudflare Workers Free 上。新版同时运行在 `api.okk.cool` 和 `api.upup.cool`，旧域名保留原有直接下载与正则筛选行为。
 
 | 你要做什么 | 入口 |
 | --- | --- |
@@ -59,9 +60,9 @@ KV 的键为小写别名，值为 JSON。`filter` 用 `&包含&排除&前缀&后
 {"repo":"advancedfx/advancedfx","filter":"&hlae&&&.zip","info":{"zh_CN":"HLAE ZIP"}}
 ~~~
 
-自建时新建 Workers KV 命名空间，将它绑定为 `KV`，写入自己的别名即可。同账号升级可复用原命名空间，跨账号部署需导出并复制键值。仓库的生产配置指向当前站点的命名空间，自建时换成自己的命名空间 ID，或在 Cloudflare 控制台为自己的 Worker 添加绑定。没有 KV 的部署仍可使用 `/repo` 和 Release 镜像。 目前生产已迁入旧站的 21 条映射。上游已下架的条目仍保留映射，例如 Clash 相关别名会返回 404。
+自建时新建 Workers KV 命名空间，将它绑定为 `KV`，写入自己的别名即可。同账号升级可复用原命名空间，跨账号部署需导出并复制键值。仓库的生产配置指向当前站点的命名空间，自建时换成自己的命名空间 ID，或在 Cloudflare 控制台为自己的 Worker 添加绑定。没有 KV 的部署仍可使用 `/repo` 和 Release 镜像。目前两个生产域名均已迁入旧站的 21 条映射，其中 `reshade-afx` 的旧值缺少 JSON 结束括号，已修复。上游已下架的条目仍保留映射，例如 Clash 相关别名会返回 404。
 
-切换旧域名之前，请核对旧站 `/repo` 文件直返和 URL 正则的调用方。原脚本可从 [旧版提交](https://github.com/Purp16/better-github-api/tree/87e78a4e16ef0d507a2922cbc3a4bf2107ad8878) 查看。
+`api.upup.cool` 使用 `LEGACY_API=1` 部署，保留旧调用的直接返回文件、URL 显式筛选的包含/排除正则、源码 ZIP 直接下载和根路径跳转到 `upup.cool`。`api.okk.cool` 未启用该变量，继续按字面筛选并返回同域跳转。两个域名运行同一版 `worker.mjs`，但各自绑定独立的 KV 命名空间；旧站原来的 `GITHUB_TOKEN` 已迁为 Cloudflare Secret，并纳入 `GITHUB_TOKENS` 列表。原脚本可从 [旧版提交](https://github.com/Purp16/better-github-api/tree/87e78a4e16ef0d507a2922cbc3a4bf2107ad8878) 查看。
 
 ## 使用示例
 
@@ -115,7 +116,7 @@ curl -fsS -D - -o /dev/null -r 0-3 "$asset"
 
 1. 打开 GitHub 的 **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**。填写名称（例如 api.okk.cool），选个人账号作为 **Resource owner**，设定过期时间。[创建 fine-grained Token](https://github.com/settings/personal-access-tokens/new)
 2. **Repository access** 选 **Public Repositories (read-only)**，保留默认权限。此服务只读取公开仓库和已发布的 Release，无需授予私有仓库、写入或组织权限。[GitHub Token 权限说明](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#creating-a-fine-grained-personal-access-token)
-3. 点击 **Generate token** 后复制 `github_pat_` 开头的值，直接存入 Cloudflare Secret。GitHub 只显示一次完整值。
+3. 点击 **Generate token** 后复制 `github_pat_` 开头的值，直接存入 Cloudflare Secret。GitHub 只显示一次完整值。`GITHUB_TOKENS` 也兼容旧版经典 PAT（`ghp_` 开头）；新部署建议使用细粒度 Token。
 
 ### 配置列表和换发
 

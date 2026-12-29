@@ -236,3 +236,45 @@ test('KV 别名兼容大小写、默认筛选、指定版本和直接分段下�
   assert.equal((await call('missing')).status, 404)
   assert.ok(lookup.slice(0,-1).every(key => key === 'example'))
 })
+
+test('旧版部署兼容直接下载、URL 正则和经典 Token', async t => {
+  const env = {
+    LEGACY_API: '1',
+    GITHUB_TOKENS: JSON.stringify(['ghp_CLASSIC_TEST_TOKEN']),
+    KV: {
+      async get(key) {
+        return key === 'hlae' ? JSON.stringify({ repo: 'cli/cli', filter: '&^linux&&&.zip' }) : null
+      }
+    }
+  }
+  const seenAuth = []
+  const upstream = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (String(url).startsWith('https://api.github.com/repos/cli/cli/releases/')) {
+      seenAuth.push(options.headers.Authorization)
+      return Response.json({ tag_name: 'v1', assets, body: 'notes', draft: false })
+    }
+    if (String(url) === 'https://api.github.com/repos/cli/cli') {
+      seenAuth.push(options.headers.Authorization)
+      return Response.json({ full_name: 'cli/cli', visibility: 'public' })
+    }
+    if (String(url).includes('/archive/')) return new Response('source ZIP')
+    return new Response('PK', { status: 206, headers: { 'Content-Range': 'bytes 0-1/12' } })
+  })
+  const call = (path, options) => worker.fetch(new Request('https://api.upup.cool' + path, options), env, { waitUntil() {} })
+  assert.equal((await call('/')).headers.get('location'), 'https://upup.cool/')
+  const source = await call('/repo/cli/cli/v1/source')
+  assert.equal(source.status, 200)
+  assert.equal(await source.text(), 'source ZIP')
+  assert.equal(source.headers.get('access-control-allow-origin'), '*')
+  const filtered = await call('/repo/cli/cli/v1/&^linux&asc&&.zip', { headers: { Range: 'bytes=0-1' } })
+  assert.equal(filtered.status, 206)
+  assert.equal(await filtered.text(), 'PK')
+  assert.equal(filtered.headers.get('access-control-allow-origin'), '*')
+  assert.equal(String(upstream.mock.calls.at(-1).arguments[0]), assets[0].browser_download_url)
+  const alias = await call('/get/hlae', { headers: { Range: 'bytes=0-1' } })
+  assert.equal(alias.status, 206)
+  assert.equal(await alias.text(), 'PK')
+  assert.ok(seenAuth.includes('Bearer ghp_CLASSIC_TEST_TOKEN'))
+  const modern = await worker.fetch(new Request('https://api.okk.cool/repo/cli/cli/v1/&^linux&&&.zip'), {}, { waitUntil() {} })
+  assert.equal(modern.status, 400)
+})
