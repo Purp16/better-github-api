@@ -179,6 +179,31 @@ async function metadata(path, ctx) {
   }
 }
 
+const validSegment = value => /^[a-zA-Z0-9_.-]+$/.test(value || '') && value !== '.' && value !== '..'
+
+function downloadHeaders(request) {
+  const result = new Headers()
+  for (const key of ['Range', 'If-Range']) {
+    if (request.headers.has(key)) result.set(key, request.headers.get(key))
+  }
+  return result
+}
+
+async function getAlias(request, key, parts, env, ctx) {
+  if (!validSegment(key)) return error('Invalid alias')
+  if (!env.KV) return error('Alias KV is unavailable', 503)
+  const value = await env.KV.get(key.toLowerCase())
+  if (value === null) return error('Unknown alias: ' + key, 404)
+  let config
+  try { config = JSON.parse(value) } catch { return error('Invalid alias configuration', 502) }
+  const repo = config?.repo?.split?.('/')
+  if (repo?.length !== 2 || !repo.every(validSegment) ||
+      (config.filter && (typeof config.filter !== 'string' || !config.filter.startsWith('&')))) {
+    return error('Invalid alias configuration', 502)
+  }
+  return repository(repo.join('/'), parts, { ...ctx, request, defaultFilter: config.filter || '' })
+}
+
 async function repository(base, parts, ctx) {
   if (parts.length > 2) return error('Invalid release path')
   if (parts[0] === 'meta' && parts.length === 1) {
@@ -198,7 +223,10 @@ async function repository(base, parts, ctx) {
   const { tag_name: version, assets, body: log } = release
   const source = 'https://github.com/' + base + '/archive/refs/tags/' + encodeURIComponent(version) + '.zip'
   if (action === 'version') return new Response(version, { headers })
-  if (action === 'source') return Response.redirect(source)
+  if (action === 'source') {
+    if (!ctx.request) return Response.redirect(source)
+    return fetch(source, { method: ctx.request.method, headers: downloadHeaders(ctx.request) })
+  }
   const files = assets.map(({ name, size, browser_download_url }) => {
     const file = { name, size, browser_download_url }
     if (ctx.mirror) file.mirror_url = ctx.origin + new URL(browser_download_url).pathname
@@ -206,11 +234,17 @@ async function repository(base, parts, ctx) {
   })
   if (action === 'info') return json({ version, source, assets: files, log })
   if (action === 'assets') return json(files)
-  const [, include, exclude, start, end] = action.split('&')
-  const matches = files.filter(({ name }) => (!include || name.includes(include)) &&
-    (!exclude || !name.includes(exclude)) && (!start || name.startsWith(start)) && (!end || name.endsWith(end)))
+  const [, include, exclude, start, end] = (action || ctx.defaultFilter || '').split('&')
+  const includePattern = !action && ctx.defaultFilter && include ? new RegExp(include) : null
+  const excludePattern = !action && ctx.defaultFilter && exclude ? new RegExp(exclude) : null
+  const matches = files.filter(({ name }) => (!include || (includePattern ? includePattern.test(name) : name.includes(include))) &&
+    (!exclude || !(excludePattern ? excludePattern.test(name) : name.includes(exclude))) && (!start || name.startsWith(start)) && (!end || name.endsWith(end)))
   if (matches.length !== 1) return error('Expected one asset, found ' + matches.length + '. See /assets')
   const download = new URL(matches[0].browser_download_url)
+  if (ctx.request && isAssetDownload(download)) {
+    const local = new URL(download.pathname + download.search, ctx.origin)
+    return downloadAsset(ctx.request, local, download, downloadHeaders(ctx.request), ctx)
+  }
   if (ctx.mirror && download.hostname === 'github.com') {
     return Response.redirect(ctx.origin + download.pathname + download.search)
   }
@@ -260,15 +294,14 @@ async function downloadAsset(request, url, upstream, rangeHeaders, ctx) {
   return assetResponse(response, 'MISS')
 }
 
+function isAssetDownload(url) {
+  return url.origin === 'https://github.com' && /^\/[^/]+\/[^/]+\/releases\/download\/[^/]+\/[^/]+$/.test(url.pathname)
+}
+
 async function mirror(request, url, ctx) {
   const upstream = new URL('https://github.com' + url.pathname + url.search)
-  const range = new Headers()
-  for (const key of ['Range', 'If-Range']) {
-    if (request.headers.has(key)) range.set(key, request.headers.get(key))
-  }
-  if (/^\/[^/]+\/[^/]+\/releases\/download\/[^/]+\/[^/]+$/.test(url.pathname)) {
-    return downloadAsset(request, url, upstream, range, ctx)
-  }
+  const range = downloadHeaders(request)
+  if (isAssetDownload(upstream)) return downloadAsset(request, url, upstream, range, ctx)
   const response = await fetch(upstream, { method: request.method, headers: range })
   if (!response.ok || request.method === 'HEAD' || !response.headers.get('content-type')?.includes('text/html') ||
       url.pathname.includes('/releases/download/')) return response
@@ -291,18 +324,28 @@ async function mirror(request, url, ctx) {
 }
 
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request, env = {}, ctx) {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers })
     if (!['GET', 'HEAD'].includes(request.method)) return error('GET or HEAD required', 405)
     const url = new URL(request.url)
     if (url.pathname === '/') return Response.redirect('https://github.com/Purp16/better-github-api')
     const [prefix, owner, repo, ...parts] = url.pathname.slice(1).replace(/[/]$/, '').split('/')
-    const valid = value => /^[a-zA-Z0-9_.-]+$/.test(value || '') && value !== '.' && value !== '..'
     try {
-      if (prefix === 'repo' && valid(owner) && valid(repo)) {
-        return await repository(owner + '/' + repo, parts.map(decodeURIComponent), { origin: url.origin, tokens: env.GITHUB_TOKENS, mirror: env.RELEASE_MIRROR === '1', waitUntil: task => ctx.waitUntil(task) })
+      const api = {
+        origin: url.origin, tokens: env.GITHUB_TOKENS, mirror: env.RELEASE_MIRROR === '1',
+        waitUntil: task => ctx.waitUntil(task)
       }
-      if (valid(prefix) && valid(owner) && repo === 'releases') return await mirror(request, url, ctx)
+      if (prefix === 'repo' && validSegment(owner) && validSegment(repo)) {
+        return await repository(owner + '/' + repo, parts.map(decodeURIComponent), api)
+      }
+      if (prefix === 'get') {
+        const [key, ...aliasParts] = url.pathname.slice(5).replace(/[/]$/, '').split('/').map(decodeURIComponent)
+        return await getAlias(request, key, aliasParts, env, api)
+      }
+      if (url.pathname === '/list' || url.pathname === '/list/') {
+        return new Response('format is corrected, but this api is not implemented currently.', { headers })
+      }
+      if (validSegment(prefix) && validSegment(owner) && repo === 'releases') return await mirror(request, url, ctx)
       return error('Unknown route', 404)
     } catch (err) {
       if (err instanceof URIError) return error('Invalid encoding')

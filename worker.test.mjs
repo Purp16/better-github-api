@@ -209,3 +209,30 @@ test('缓存超限、禁止缓存或缺少长度的文件时仍可流式下载',
     assert.equal(await response.text(), 'PK')
   }
 })
+
+test('KV 别名兼容大小写、默认筛选、指定版本和直接分段下载', async t => {
+  const lookup = []
+  const env = { KV: { async get(key) {
+    lookup.push(key)
+    return key === 'example' ? JSON.stringify({ repo: 'cli/cli', filter: '&^linux&&&.zip' }) : null
+  } } }
+  const ctx = { waitUntil() {} }
+  const call = (suffix, options) => worker.fetch(new Request('https://example.org/get/' + suffix, options), env, ctx)
+  const upstream = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (String(url).includes('api.github.com')) return Response.json({ tag_name: 'v1', assets, body: 'notes' })
+    if (String(url).includes('/archive/')) return new Response('source ZIP')
+    return new Response('PK', { status: 206, headers: { 'Content-Range': 'bytes 0-1/12' } })
+  })
+  assert.equal(await (await call('EXAMPLE/version')).text(), 'v1')
+  assert.equal((await (await call('example/v1/info')).json()).assets.length, assets.length)
+  assert.equal(await (await call('example/v1/source')).text(), 'source ZIP')
+  const ranged = await call('example', { headers: { Range: 'bytes=0-1' } })
+  assert.equal(ranged.status, 206)
+  assert.equal(await ranged.text(), 'PK')
+  assert.equal(String(upstream.mock.calls.at(-1).arguments[0]), assets[0].browser_download_url)
+  assert.equal(upstream.mock.calls.at(-1).arguments[1].headers.get('range'), 'bytes=0-1')
+  await call('example/v1/&windows')
+  assert.equal(String(upstream.mock.calls.at(-1).arguments[0]), assets[2].browser_download_url)
+  assert.equal((await call('missing')).status, 404)
+  assert.ok(lookup.slice(0,-1).every(key => key === 'example'))
+})

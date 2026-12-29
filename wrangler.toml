@@ -11,3 +11,7 @@ routes = [{ pattern = "api.okk.cool", custom_domain = true }]
 
 [env.production.vars]
 RELEASE_MIRROR = "1"
+
+[[env.production.kv_namespaces]]
+binding = "KV"
+id = "5b17ba5ac0a14a0e856d3a5247bafa2c"
