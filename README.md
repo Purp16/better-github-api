@@ -1,11 +1,64 @@
+# better-github-api
+
+用 Cloudflare Workers 读取公开仓库信息、查询 Release、筛选和下载附件。新版入口是 [worker.mjs](worker.mjs)，可用 Workers Free 和 Cache API，无需 GitHub Token、KV、R2 或付费功能。
+
+## 快速开始
+
+用 Node.js 22+ 在仓库根目录运行以下命令。先在 workers.dev 独立验证，再按需绑定域名。
+
+~~~sh
+node --test worker.test.mjs
+npx wrangler@4 dev
+npx wrangler@4 deploy --dry-run
+npx wrangler@4 deploy
+~~~
+
+本地示例 [仓库信息](http://localhost:8787/repo/advancedfx/advancedfx/meta) · [最新版本](http://localhost:8787/repo/advancedfx/advancedfx/version) · [全部附件](http://localhost:8787/repo/advancedfx/advancedfx/assets) · [发布页](http://localhost:8787/advancedfx/advancedfx/releases)
+
+## 接口
+
+以 /repo/advancedfx/advancedfx 为前缀。将 latest 换为具体 tag 可查询历史版本，tag 内的斜杠应编码为 %2F。
+
+| 后缀 | 结果 |
+| --- | --- |
+| /meta | 仓库描述、默认分支、星标数、fork 数、归档状态等，适用于没有 Release 的仓库 |
+| /version 或 /latest/version | tag 纯文本 |
+| /info 或 /latest/info | version、source、assets、log |
+| /assets 或 /latest/assets | 附件名称、字节数和 GitHub 原始下载地址 |
+| /source 或 /latest/source | 跳转到源码 ZIP |
+| /latest 或省略 | 仅有一个附件时跳转下载 |
+| /&hlae&&&.zip | 按包含、排除、前缀、后缀的顺序匹配文件名，区分大小写，按字面匹配 |
+
+匹配零个或多个附件时返回 400，可先查看 /assets。GitHub 上游的 404、403、429 等状态会透传。成功的元数据在当前边缘节点缓存 300 秒，同一实例合并相同的并发查询。缓存可能提前淘汰。未认证 GitHub API 的限额按出口 IP 共享，公共实例仍受 GitHub 和 Workers Free 配额限制。
+
+## gh.upup.cool 路由建议
+
+先在独立域名验证。需要接入旧镜像时，仅将以下路径交给新 Worker，其余路径继续由原服务处理。若现有镜像绑定为 Custom Domain，先检查同域 Worker 的路由优先级。
+
+~~~text
+gh.upup.cool/advancedfx/advancedfx/releases*
+gh.upup.cool/repo/*
+~~~
+
+Cloudflare Workers 的路由通配符可跨多个路径段，部署前请在控制台验证匹配结果。其他仓库可以按相同方式添加精确前缀，例如 gh.upup.cool/cli/cli/releases*。也可把 [mirror 函数](worker.mjs) 接入现有 Worker 的 Release 分支。
+
+发布页使用 HTMLRewriter 将 include-fragment 的 src、data-deferred-src 改为同源路径，并提供直接打开附件片段的链接。下载保留 Range、If-Range，流式返回文件。默认 API 跳转 GitHub 官方下载地址。若同一域名已接入上述 Release 路由，在 Worker 变量中设置 RELEASE_MIRROR=1 即可让单附件筛选结果经过镜像。JSON 保留原始链接。
+
+验证时打开 /advancedfx/advancedfx/releases，点击“直接查看附件”，检查 ZIP 和安装包。回滚可移除新增路由。原版 api.js、cdn.js 保留供旧实例使用。旧版 /get、/list 等 KV 草案和通用代理由旧实例处理。
+
+---
+
+<details>
+<summary>历史版本部署说明和接口设计（含已失效的服务与未完成的功能）</summary>
+
 <h1 align="center">better-github-api</h1>
 
 <p align="center">Better, Eazy, Access Anywhere</p>
 
-<p align="center"><img src="https://img.shields.io/github/stars/One-Studio/better-github-api.svg?style=flat&color=green"  onclick="https://github.com/One-Studio/better-github-api'" />
-<img src="https://img.shields.io/github/forks/One-Studio/better-github-api.svg?style=flat&color=critical"  onclick="https://github.com/One-Studio/better-github-api'" />
+<p align="center"><img src="https://img.shields.io/github/stars/Purp16/better-github-api.svg?style=flat&color=green"  onclick="https://github.com/Purp16/better-github-api'" />
+<img src="https://img.shields.io/github/forks/Purp16/better-github-api.svg?style=flat&color=critical"  onclick="https://github.com/Purp16/better-github-api'" />
 <img src="https://img.shields.io/badge/license-MIT-orange.svg?style=flat"  />
-<img src="https://img.shields.io/badge/$-donate-ff69b4.svg?style=flat"  onclick="https://github.com/One-Studio/better-github-api#捐赠'" /></p>
+<img src="https://img.shields.io/badge/$-donate-ff69b4.svg?style=flat"  onclick="https://github.com/Purp16/better-github-api#捐赠'" /></p>
 
 ## 介绍
 
@@ -40,7 +93,7 @@
 
 ## 使用
 
-如果有配置好的API服务可以直接使用，API[参考这里](##API设计)，这里给出可用的域名，请尽量自己搭建减少这里的压力，毕竟是免费的，也可[提交你的域名](https://github.com/One-Studio/better-github-api/issues)：
+如果有配置好的API服务可以直接使用，API[参考这里](##API设计)，这里给出可用的域名，请尽量自己搭建减少这里的压力，毕竟是免费的，也可[提交你的域名](https://github.com/Purp16/better-github-api/issues)：
 
 - https://api.upup.cool
 - ...
@@ -53,8 +106,8 @@
 | 获取[advancedfx](https://github.com/advancedfx/advancedfx)仓库的最新版本号                               | https://api.upup.cool/repo/advancedfx/advancedfx/version                  |
 | 获取[advancedfx](https://github.com/advancedfx/advancedfx)仓库的最新版本包含hlae字符串的zip压缩包        | https://api.upup.cool/repo/advancedfx/advancedfx/&hlae&&&.zip             |
 | 获取[advancedfx](https://github.com/advancedfx/advancedfx)仓库的最新版本号v2.115.0的HLAE_Setup.exe安装器 | https://api.upup.cool/repo/advancedfx/advancedfx/v2.115.0/&HLAE_Setup.exe |
-| 获取本仓库最新源代码                                                                                     | https://api.upup.cool/repo/One-Studio/better-github-api/source            |
-| 获取本仓库最新简化信息                                                                                   | https://api.upup.cool/repo/One-Studio/better-github-api/info              |
+| 获取本仓库最新源代码                                                                                     | https://api.upup.cool/repo/Purp16/better-github-api/source            |
+| 获取本仓库最新简化信息                                                                                   | https://api.upup.cool/repo/Purp16/better-github-api/info              |
 | 获取...上述zip压缩包，使用KV键值对[预先存好的信息](##/get)                                               | https://api.upup.cool/get/hlae                                            |
 | 获取[advancedfx](https://github.com/advancedfx/advancedfx)仓库的最新版本号                               | https://api.upup.cool/get/hlae/version                                    |
 
@@ -234,3 +287,5 @@ filter用`&`分隔的过滤器各个部分，**必须&开头**，格式为 &`inc
 | /get/hlae            |                    |
 
 ### /submit（未完成）
+
+</details>
