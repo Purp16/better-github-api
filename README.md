@@ -55,7 +55,15 @@ curl -sS -w '\nHTTP %{http_code}\n' "$hlae/no-such-release-20261229/info"
 
 ## 缓存和响应
 
-成功的 API 元数据在当前边缘节点缓存 300 秒，同一 Worker 实例会合并相同的并发请求。附件由 GitHub 流式回源。GitHub 匿名 API 额度按出口 IP 共享，额度耗尽时会尝试读取 GitHub 公开页面。回退数据的 `updated_at` 与 `size` 可能是 `null`，`log` 为发布说明的纯文本。若公开页面确认仓库或 Release 不可访问，API 返回 404。回退也不可用时，会返回 GitHub API 的错误状态（如 403 或 429）。
+成功的 API 元数据在当前边缘节点缓存 300 秒，同一 Worker 实例会合并相同的并发请求。公开附件首次下载时由 GitHub 流式回源。完整的 HTTP 200 响应在文件大小已知且不超过 64 MiB 时可在当前边缘节点缓存 1 小时，随后可直接从缓存下载完整文件或单个字节范围。超过限额、只请求部分文件且缓存未命中，或 GitHub 明确禁止缓存时继续回源。GitHub 匿名 API 额度按出口 IP 共享，额度耗尽时会尝试读取 GitHub 公开页面。回退数据的 `updated_at` 与 `size` 可能是 `null`，`log` 为发布说明的纯文本。若公开页面确认仓库或 Release 不可访问，API 返回 404。回退也不可用时，会返回 GitHub API 的错误状态（如 403 或 429）。
+
+附件响应可通过 `X-Asset-Cache` 判断。`MISS` 表示本次回源并尝试填充缓存，`HIT` 表示从缓存返回，`BYPASS` 表示本次直接回源。缓存可以提前淘汰，各边缘节点分别填充。先用一次完整 GET 预热，再检查 Range 下载是否命中。
+
+~~~sh
+asset='https://api.okk.cool/advancedfx/advancedfx/releases/download/v2.194.0/hlae_2_194_0.zip'
+curl -fsS -D - -o /dev/null "$asset"
+curl -fsS -D - -o /dev/null -r 0-3 "$asset"
+~~~
 
 ## GitHub 认证和额度
 

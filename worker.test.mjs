@@ -136,3 +136,76 @@ test('限流时跳过认证 REST，退避期结束后恢复', async t => {
   assert.equal((await authenticatedGet('meta')).status, 200)
   assert.equal(apiCalls, 2)
 })
+
+test('完整附件可写入边缘缓存，重复下载和单段 Range 从缓存返回', async t => {
+  const url = 'https://example.org/cli/cli/releases/download/v1/linux.zip'
+  const key = 'https://example.org/__assets/v1/cli/cli/releases/download/v1/linux.zip'
+  const writes = []
+  const ctx = { waitUntil: write => writes.push(write) }
+  let stored
+  const cache = {
+    async match(request) {
+      assert.equal(request.url, key)
+      if (stored && request.headers.get('range') === 'bytes=0-1') {
+        return new Response('PK', { status: 206, headers: { 'Content-Range': 'bytes 0-1/4' } })
+      }
+      return stored?.clone()
+    },
+    async put(url, response) {
+      assert.equal(url, key)
+      assert.equal(response.headers.get('cache-control'), 'public, max-age=3600')
+      stored = response
+    }
+  }
+  globalThis.caches = { default: cache }
+  t.after(() => { delete globalThis.caches })
+  const upstream = t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    if (options.headers.has('range')) {
+      return new Response('PK', { status: 206, headers: { 'Content-Range': 'bytes 0-1/4' } })
+    }
+    return new Response('PK12', { headers: { 'Content-Length': '4', 'Content-Type': 'application/zip' } })
+  })
+
+  const getAsset = options => worker.fetch(new Request(url, options), {}, ctx)
+  const coldRange = await getAsset({ headers: { Range: 'bytes=0-1' } })
+  assert.equal(coldRange.headers.get('x-asset-cache'), 'BYPASS')
+  assert.equal(coldRange.status, 206)
+  assert.equal(writes.length, 0)
+  const first = await getAsset()
+  assert.equal(first.headers.get('x-asset-cache'), 'MISS')
+  assert.equal(await first.text(), 'PK12')
+  await Promise.all(writes)
+  const second = await getAsset()
+  assert.equal(second.headers.get('x-asset-cache'), 'HIT')
+  assert.equal(await second.text(), 'PK12')
+  const head = await getAsset({ method: 'HEAD' })
+  assert.equal(head.headers.get('x-asset-cache'), 'HIT')
+  assert.equal(await head.text(), '')
+  const hotRange = await getAsset({ headers: { Range: 'bytes=0-1' } })
+  assert.equal(hotRange.headers.get('x-asset-cache'), 'HIT')
+  assert.equal(hotRange.status, 206)
+  assert.equal(await hotRange.text(), 'PK')
+  assert.equal(upstream.mock.callCount(), 2)
+  const conditionalRange = await getAsset({ headers: { Range: 'bytes=0-1', 'If-Range': '"v1"' } })
+  assert.equal(conditionalRange.headers.get('x-asset-cache'), 'BYPASS')
+  assert.equal(upstream.mock.callCount(), 3)
+})
+
+test('缓存超限、禁止缓存或缺少长度的文件时仍可流式下载', async t => {
+  const url = 'https://example.org/cli/cli/releases/download/v1/linux.zip'
+  globalThis.caches = { default: { match: async () => undefined } }
+  t.after(() => { delete globalThis.caches })
+  const upstream = t.mock.method(globalThis, 'fetch', async () => new Response('PK', {
+    headers: { 'Content-Length': '67108865' }
+  }))
+  upstream.mock.mockImplementationOnce(async () => new Response('PK', {
+    headers: { 'Content-Length': '2', 'Cache-Control': 'no-store' }
+  }), 1)
+  upstream.mock.mockImplementationOnce(async () => new Response('PK'), 2)
+  const ctx = { waitUntil() { assert.fail('ineligible response must not be cached') } }
+  for (let i = 0; i < 3; i++) {
+    const response = await worker.fetch(new Request(url), {}, ctx)
+    assert.equal(response.headers.get('x-asset-cache'), 'BYPASS')
+    assert.equal(await response.text(), 'PK')
+  }
+})

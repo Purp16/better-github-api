@@ -217,11 +217,57 @@ async function repository(base, parts, ctx) {
   return Response.redirect(download.href)
 }
 
-async function mirror(request, url) {
+const assetCacheMaxBytes = 64 * 1024 * 1024
+const assetCacheMaxAge = 3600
+
+function assetResponse(response, status, head = false) {
+  const responseHeaders = new Headers(response.headers)
+  responseHeaders.set('X-Asset-Cache', status)
+  return new Response(head ? null : response.body, {
+    status: response.status, statusText: response.statusText, headers: responseHeaders
+  })
+}
+
+async function downloadAsset(request, url, upstream, rangeHeaders, ctx) {
+  const cache = globalThis.caches?.default
+  const range = rangeHeaders.get('range')
+  const head = request.method === 'HEAD'
+  const fetchAsset = () => fetch(upstream, { method: request.method, headers: rangeHeaders })
+  if (!cache || url.search || rangeHeaders.has('if-range') || (range && !/^bytes=(?:[0-9]+-[0-9]*|-[0-9]+)$/i.test(range))) {
+    return assetResponse(await fetchAsset(), 'BYPASS', head)
+  }
+
+  const key = url.origin + '/__assets/v1' + url.pathname
+  const cached = await cache.match(new Request(key, { headers: rangeHeaders })).catch(() => null)
+  if (cached && cached.status === (range ? 206 : 200)) {
+    return assetResponse(cached, 'HIT', head)
+  }
+
+  const response = await fetchAsset()
+  const size = Number(response.headers.get('content-length'))
+  const policy = response.headers.get('cache-control') || ''
+  if (head || range || response.status !== 200 || size <= 0 || !Number.isSafeInteger(size) || size > assetCacheMaxBytes ||
+      response.headers.has('set-cookie') || response.headers.has('content-encoding') || response.headers.has('content-range') ||
+      response.headers.get('content-type')?.includes('text/html') || /\b(private|no-store|no-cache)\b/i.test(policy)) {
+    return assetResponse(response, 'BYPASS', head)
+  }
+
+  const entry = new Response(response.clone().body, response)
+  entry.headers.delete('Age')
+  entry.headers.delete('Date')
+  entry.headers.set('Cache-Control', 'public, max-age=' + assetCacheMaxAge)
+  ctx.waitUntil(cache.put(key, entry).catch(() => {}))
+  return assetResponse(response, 'MISS')
+}
+
+async function mirror(request, url, ctx) {
   const upstream = new URL('https://github.com' + url.pathname + url.search)
   const range = new Headers()
   for (const key of ['Range', 'If-Range']) {
     if (request.headers.has(key)) range.set(key, request.headers.get(key))
+  }
+  if (/^\/[^/]+\/[^/]+\/releases\/download\/[^/]+\/[^/]+$/.test(url.pathname)) {
+    return downloadAsset(request, url, upstream, range, ctx)
   }
   const response = await fetch(upstream, { method: request.method, headers: range })
   if (!response.ok || request.method === 'HEAD' || !response.headers.get('content-type')?.includes('text/html') ||
@@ -256,7 +302,7 @@ export default {
       if (prefix === 'repo' && valid(owner) && valid(repo)) {
         return await repository(owner + '/' + repo, parts.map(decodeURIComponent), { origin: url.origin, tokens: env.GITHUB_TOKENS, mirror: env.RELEASE_MIRROR === '1', waitUntil: task => ctx.waitUntil(task) })
       }
-      if (valid(prefix) && valid(owner) && repo === 'releases') return await mirror(request, url)
+      if (valid(prefix) && valid(owner) && repo === 'releases') return await mirror(request, url, ctx)
       return error('Unknown route', 404)
     } catch (err) {
       if (err instanceof URIError) return error('Invalid encoding')
