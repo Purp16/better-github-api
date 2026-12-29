@@ -9,7 +9,7 @@ async function publicPage(path) {
     headers: { 'User-Agent': 'better-github-api', Accept: 'text/html' },
     signal: AbortSignal.timeout(10000)
   })
-  if (!response.ok || new URL(response.url).origin !== 'https://github.com') {
+  if (new URL(response.url).origin !== 'https://github.com' || (!response.ok && response.status !== 404)) {
     throw new Error('Public page unavailable')
   }
   return response
@@ -20,6 +20,7 @@ async function fromPage(path) {
   const base = owner + '/' + repo
   if (!ref) {
     const page = await publicPage(base)
+    if (page.status === 404) return error('GitHub HTTP 404', 404)
     let data = ''
     const parser = new HTMLRewriter().on('script[data-target="react-app.embeddedData"]', {
       text(chunk) { data += chunk.text }
@@ -36,6 +37,7 @@ async function fromPage(path) {
     }
   }
   const page = await publicPage(base + '/releases/' + (tag ? 'tag/' + tag : 'latest'))
+  if (page.status === 404) return error('GitHub HTTP 404', 404)
   const current = new URL(page.url)
   const marker = '/releases/tag/'
   if (!current.pathname.includes(marker)) throw new Error('Missing release tag')
@@ -46,6 +48,7 @@ async function fromPage(path) {
   })
   await parser.transform(page).arrayBuffer()
   const fragment = await publicPage(root.slice(1) + '/releases/expanded_assets/' + version)
+  if (!fragment.ok) throw new Error('Release assets unavailable')
   const assets = []
   const links = new HTMLRewriter().on('a[href]', {
     element(el) {
@@ -85,6 +88,7 @@ async function metadata(path, ctx) {
       return result
     }
 
+    if (data instanceof Response) return data
     if (cache) {
       const entry = Response.json(data, { headers: { 'Cache-Control': 'public, max-age=300' } })
       ctx.waitUntil(cache.put(key, entry).catch(() => {}))

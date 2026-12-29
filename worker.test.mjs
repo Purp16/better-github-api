@@ -61,3 +61,18 @@ test('仓库元数据无需 Release', async t => {
   })
   assert.deepEqual(await (await get('meta')).json(), { full_name: 'cli/cli', archived: false })
 })
+
+test('REST 匿名额度耗尽时保留公开仓库和 Release 页面确认的 404', async t => {
+  const upstream = t.mock.method(globalThis, 'fetch', async url => {
+    if (url.startsWith('https://api.github.com/')) {
+      return new Response(null, { status: 403, headers: { 'x-ratelimit-remaining': '0' } })
+    }
+    const response = new Response(null, { status: 404 })
+    Object.defineProperty(response, 'url', { value: url })
+    return response
+  })
+  assert.equal((await get('meta')).status, 404)
+  assert.equal((await get('missing-tag/info')).status, 404)
+  assert.equal(upstream.mock.calls[1].arguments[0], 'https://github.com/cli/cli')
+  assert.equal(upstream.mock.calls[3].arguments[0], 'https://github.com/cli/cli/releases/tag/missing-tag')
+})

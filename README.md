@@ -1,60 +1,73 @@
 # better-github-api
 
-用 Cloudflare Workers 读取公开仓库信息、查询 Release、筛选和下载附件。新版入口是 [worker.mjs](worker.mjs)，可用 Workers Free 和 Cache API，无需 GitHub Token、KV、R2 或付费功能。
+在 Cloudflare Workers 上查询公开 GitHub 仓库和 Release，并通过同域链接下载发行附件。生产实例运行在 [api.okk.cool](https://api.okk.cool)。可用 Workers Free 和 Cache API 部署，无需 GitHub Token、KV 或 R2。
 
-## 在线服务
+## 在线接口
 
-生产实例部署在 **api.okk.cool**。
+API 路径以 `/repo/{owner}/{repo}` 开头。Release 路径可省略版本或使用 `latest`。查询历史版本时用完整 tag（例如 `v2.194.0`），tag 内的斜杠写作 `%2F`。
 
-- [公开仓库信息](https://api.okk.cool/repo/Purp16/better-github-api/meta)
-- [HLAE 最新版本和附件](https://api.okk.cool/repo/advancedfx/advancedfx/info)
-- [HLAE 发布页](https://api.okk.cool/advancedfx/advancedfx/releases)
+| 路径 | 响应 | 在线示例 |
+| --- | --- | --- |
+| `/repo/{owner}/{repo}/meta` | 200 JSON，包含描述、默认分支、星标数、fork 数和归档状态 | [CSGO-Toolbox 仓库信息](https://api.okk.cool/repo/Purp16/CSGO-Toolbox/meta) |
+| `/repo/{owner}/{repo}/[tag/]version` | 200 纯文本，内容为 tag | [GitHub CLI 最新版本](https://api.okk.cool/repo/cli/cli/version) |
+| `/repo/{owner}/{repo}/[tag/]info` | 200 JSON，包含 version、source、assets、log | [HLAE 最新发布详情](https://api.okk.cool/repo/advancedfx/advancedfx/info) |
+| `/repo/{owner}/{repo}/[tag/]assets` | 200 JSON 数组，包含名称、字节数、原始下载地址和镜像下载地址 | [HLAE v2.194.0 附件](https://api.okk.cool/repo/advancedfx/advancedfx/v2.194.0/assets) |
+| `/repo/{owner}/{repo}/[tag/]source` | 302 到 GitHub 源码 ZIP | [HLAE v2.194.0 源码](https://api.okk.cool/repo/advancedfx/advancedfx/v2.194.0/source) |
+| `/repo/{owner}/{repo}[/tag]` | 恰好有一个附件时返回 302 | 多附件时先查 `/assets` |
+| `/repo/{owner}/{repo}/[tag/]&include&exclude&start&end` | 恰好匹配一个附件时返回 302 到同域下载地址 | [筛选 HLAE v2.194.0 ZIP](https://api.okk.cool/repo/advancedfx/advancedfx/v2.194.0/%26hlae%26%26%26.zip) |
+| `/{owner}/{repo}/releases` | 200 HTML，每个 Release 有“直接查看附件”链接 | [HLAE 发布页](https://api.okk.cool/advancedfx/advancedfx/releases) |
+| `/{owner}/{repo}/releases/expanded_assets/{tag}` | 200 HTML，可直接查看和点击下载链接 | [HLAE v2.194.0 附件页](https://api.okk.cool/advancedfx/advancedfx/releases/expanded_assets/v2.194.0) |
+| `/{owner}/{repo}/releases/download/{tag}/{file}` | 流式下载，支持 Range 和 If-Range | [HLAE v2.194.0 ZIP](https://api.okk.cool/advancedfx/advancedfx/releases/download/v2.194.0/hlae_2_194_0.zip) |
 
-生产配置绑定自定义域名并启用同域下载，可通过 `npx wrangler@4 deploy --env production` 更新。
+方括号内为可选路径。附件筛选四个条件依次是包含、排除、前缀和后缀，区分大小写，按字面匹配。留空表示跳过该条件。Shell 中请给带 `&` 的 URL 加引号。匹配零个或多个附件时返回 400，请先查 `/assets`。附件字段 `browser_download_url` 指向 GitHub，`mirror_url` 指向同域镜像。
 
-## 快速开始
+## 使用示例
 
-用 Node.js 22+ 在仓库根目录运行以下命令。先在 workers.dev 独立验证，再按需绑定域名。
+以下命令使用 curl。固定版本的例子采用 HLAE v2.194.0，`latest` 会随项目发版变化。
+
+~~~sh
+base=https://api.okk.cool
+hlae="$base/repo/advancedfx/advancedfx"
+
+# 查询没有 Release 的归档仓库。archived 为 true。
+curl -fsS "$base/repo/Purp16/CSGO-Toolbox/meta"
+
+# 获取 GitHub CLI 最新版本号，以及 HLAE 历史版本的详情和附件。
+curl -fsS "$base/repo/cli/cli/version"
+curl -fsS "$hlae/v2.194.0/info"
+curl -fsS "$hlae/v2.194.0/assets"
+
+# 查看源码 ZIP 的跳转地址。返回 302。
+curl -sS -D - -o /dev/null "$hlae/v2.194.0/source"
+
+# 筛选名称包含 hlae、以 .zip 结尾的附件，跟随同域跳转下载。
+curl -fSL "$hlae/v2.194.0/&hlae&&&.zip" -o hlae_2_194_0.zip
+
+# 只下载前 4 字节。最终响应为 206，文件头为 50 4b 03 04。
+curl -fsSL -r 0-3 "$hlae/v2.194.0/&hlae&&&.zip" | od -An -tx1
+
+# 四个附件未加筛选，返回 400。
+curl -sS -w '\nHTTP %{http_code}\n' "$hlae/v2.194.0"
+
+# tag 不存在，返回 404。
+curl -sS -w '\nHTTP %{http_code}\n' "$hlae/no-such-release-20261229/info"
+~~~
+
+## 缓存和响应
+
+成功的 API 元数据在当前边缘节点缓存 300 秒，同一 Worker 实例会合并相同的并发请求。附件由 GitHub 流式回源。GitHub 匿名 API 额度按出口 IP 共享，额度耗尽时会尝试读取 GitHub 公开页面。回退数据的 `updated_at` 与 `size` 可能是 `null`，`log` 为发布说明的纯文本。若公开页面确认仓库或 Release 不可访问，API 返回 404。回退也不可用时，会返回 GitHub API 的错误状态（如 403 或 429）。
+
+## 本地运行和部署
+
+使用 Node.js 22+，在仓库根目录运行以下命令。
 
 ~~~sh
 node --test worker.test.mjs
 npx wrangler@4 dev
-npx wrangler@4 deploy --dry-run
-npx wrangler@4 deploy
+npx wrangler@4 deploy --dry-run --env production
 ~~~
 
-本地示例 [仓库信息](http://localhost:8787/repo/advancedfx/advancedfx/meta) · [最新版本](http://localhost:8787/repo/advancedfx/advancedfx/version) · [全部附件](http://localhost:8787/repo/advancedfx/advancedfx/assets) · [发布页](http://localhost:8787/advancedfx/advancedfx/releases)
-
-## 接口
-
-以 /repo/advancedfx/advancedfx 为前缀。将 latest 换为具体 tag 可查询历史版本，tag 内的斜杠应编码为 %2F。
-
-| 后缀 | 结果 |
-| --- | --- |
-| /meta | 仓库描述、默认分支、星标数、fork 数、归档状态等，适用于没有 Release 的仓库 |
-| /version 或 /latest/version | tag 纯文本 |
-| /info 或 /latest/info | version、source、assets、log |
-| /assets 或 /latest/assets | 附件名称、字节数和 GitHub 原始下载地址 |
-| /source 或 /latest/source | 跳转到源码 ZIP |
-| /latest 或省略 | 仅有一个附件时跳转下载 |
-| /&hlae&&&.zip | 按包含、排除、前缀、后缀的顺序匹配文件名，区分大小写，按字面匹配 |
-
-匹配零个或多个附件时返回 400，可先查看 /assets。GitHub 上游的 404、403、429 等状态会透传。成功的元数据在当前边缘节点缓存 300 秒，同一实例合并相同的并发查询。缓存可能提前淘汰。未认证 GitHub API 的限额按出口 IP 共享。匿名额度耗尽时，Worker 尝试从 GitHub 公开仓库页、Release 页及附件片段读取数据，仍不可用时返回上游错误。回退响应中的更新时间和附件字节数为 null，发布日志为文本。页面结构变化可能影响回退，公共实例仍受 GitHub 和 Workers Free 配额限制。
-
-## gh.upup.cool 路由建议
-
-先在独立域名验证。需要接入旧镜像时，仅将以下路径交给新 Worker，其余路径继续由原服务处理。若现有镜像绑定为 Custom Domain，先检查同域 Worker 的路由优先级。
-
-~~~text
-gh.upup.cool/advancedfx/advancedfx/releases*
-gh.upup.cool/repo/*
-~~~
-
-Cloudflare Workers 的路由通配符可跨多个路径段，部署前请在控制台验证匹配结果。其他仓库可以按相同方式添加精确前缀，例如 gh.upup.cool/cli/cli/releases*。也可把 [mirror 函数](worker.mjs) 接入现有 Worker 的 Release 分支。
-
-发布页使用 HTMLRewriter 将 include-fragment 的 src、data-deferred-src 改为同源路径，并提供直接打开附件片段的链接。下载保留 Range、If-Range，流式返回文件。默认 API 跳转 GitHub 官方下载地址。若同一域名已接入上述 Release 路由，在 Worker 变量中设置 RELEASE_MIRROR=1 即可让单附件筛选结果经过镜像。JSON 保留原始链接，启用同域下载时也提供 mirror_url。
-
-验证时打开 /advancedfx/advancedfx/releases，点击“直接查看附件”，检查 ZIP 和安装包。回滚可移除新增路由。原版 api.js、cdn.js 保留供旧实例使用。旧版 /get、/list 等 KV 草案和通用代理由旧实例处理。
+本地可访问 `http://localhost:8787/repo/advancedfx/advancedfx/info`。执行 `npx wrangler@4 deploy` 会部署到独立的预览 Worker。具备 okk.cool 区域权限的账号可用 `npx wrangler@4 deploy --env production` 更新正式服务。生产配置启用 `RELEASE_MIRROR=1`，附件筛选结果跳转到 api.okk.cool。
 
 ---
 
