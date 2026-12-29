@@ -2,6 +2,16 @@
 
 用 Cloudflare Workers 读取公开仓库信息、查询 Release、筛选和下载附件。新版入口是 [worker.mjs](worker.mjs)，可用 Workers Free 和 Cache API，无需 GitHub Token、KV、R2 或付费功能。
 
+## 在线服务
+
+生产实例部署在 **api.okk.cool**。
+
+- [公开仓库信息](https://api.okk.cool/repo/Purp16/better-github-api/meta)
+- [HLAE 最新版本和附件](https://api.okk.cool/repo/advancedfx/advancedfx/info)
+- [HLAE 发布页](https://api.okk.cool/advancedfx/advancedfx/releases)
+
+生产配置绑定自定义域名并启用同域下载，可通过 `npx wrangler@4 deploy --env production` 更新。
+
 ## 快速开始
 
 用 Node.js 22+ 在仓库根目录运行以下命令。先在 workers.dev 独立验证，再按需绑定域名。
@@ -29,7 +39,7 @@ npx wrangler@4 deploy
 | /latest 或省略 | 仅有一个附件时跳转下载 |
 | /&hlae&&&.zip | 按包含、排除、前缀、后缀的顺序匹配文件名，区分大小写，按字面匹配 |
 
-匹配零个或多个附件时返回 400，可先查看 /assets。GitHub 上游的 404、403、429 等状态会透传。成功的元数据在当前边缘节点缓存 300 秒，同一实例合并相同的并发查询。缓存可能提前淘汰。未认证 GitHub API 的限额按出口 IP 共享，公共实例仍受 GitHub 和 Workers Free 配额限制。
+匹配零个或多个附件时返回 400，可先查看 /assets。GitHub 上游的 404、403、429 等状态会透传。成功的元数据在当前边缘节点缓存 300 秒，同一实例合并相同的并发查询。缓存可能提前淘汰。未认证 GitHub API 的限额按出口 IP 共享。匿名额度耗尽时，Worker 尝试从 GitHub 公开仓库页、Release 页及附件片段读取数据，仍不可用时返回上游错误。回退响应中的更新时间和附件字节数为 null，发布日志为文本。页面结构变化可能影响回退，公共实例仍受 GitHub 和 Workers Free 配额限制。
 
 ## gh.upup.cool 路由建议
 
@@ -42,7 +52,7 @@ gh.upup.cool/repo/*
 
 Cloudflare Workers 的路由通配符可跨多个路径段，部署前请在控制台验证匹配结果。其他仓库可以按相同方式添加精确前缀，例如 gh.upup.cool/cli/cli/releases*。也可把 [mirror 函数](worker.mjs) 接入现有 Worker 的 Release 分支。
 
-发布页使用 HTMLRewriter 将 include-fragment 的 src、data-deferred-src 改为同源路径，并提供直接打开附件片段的链接。下载保留 Range、If-Range，流式返回文件。默认 API 跳转 GitHub 官方下载地址。若同一域名已接入上述 Release 路由，在 Worker 变量中设置 RELEASE_MIRROR=1 即可让单附件筛选结果经过镜像。JSON 保留原始链接。
+发布页使用 HTMLRewriter 将 include-fragment 的 src、data-deferred-src 改为同源路径，并提供直接打开附件片段的链接。下载保留 Range、If-Range，流式返回文件。默认 API 跳转 GitHub 官方下载地址。若同一域名已接入上述 Release 路由，在 Worker 变量中设置 RELEASE_MIRROR=1 即可让单附件筛选结果经过镜像。JSON 保留原始链接，启用同域下载时也提供 mirror_url。
 
 验证时打开 /advancedfx/advancedfx/releases，点击“直接查看附件”，检查 ZIP 和安装包。回滚可移除新增路由。原版 api.js、cdn.js 保留供旧实例使用。旧版 /get、/list 等 KV 草案和通用代理由旧实例处理。
 

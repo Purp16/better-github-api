@@ -3,6 +3,62 @@ const json = (data, status = 200) => Response.json(data, { status, headers })
 const error = (message, status = 400) => json({ message }, status)
 const pending = new Map()
 
+// Anonymous GitHub REST quotas are shared by Workers using the same egress IP.
+async function publicPage(path) {
+  const response = await fetch('https://github.com/' + path, {
+    headers: { 'User-Agent': 'better-github-api', Accept: 'text/html' },
+    signal: AbortSignal.timeout(10000)
+  })
+  if (!response.ok || new URL(response.url).origin !== 'https://github.com') {
+    throw new Error('Public page unavailable')
+  }
+  return response
+}
+
+async function fromPage(path) {
+  const [owner, repo, , ref, tag] = path.split('/')
+  const base = owner + '/' + repo
+  if (!ref) {
+    const page = await publicPage(base)
+    let data = ''
+    const parser = new HTMLRewriter().on('script[data-target="react-app.embeddedData"]', {
+      text(chunk) { data += chunk.text }
+    })
+    await parser.transform(page).arrayBuffer()
+    const { codeViewLayoutRoute, sidebarAbout } = JSON.parse(data).payload
+    const { ownerLogin, name, defaultBranch, isArchived } = codeViewLayoutRoute.repo
+    const full_name = ownerLogin + '/' + name
+    return {
+      full_name, html_url: 'https://github.com/' + full_name, default_branch: defaultBranch,
+      archived: isArchived, description: sidebarAbout?.description ?? null,
+      stargazers_count: sidebarAbout?.stargazerCount ?? null, forks_count: sidebarAbout?.forksCount ?? null,
+      updated_at: null
+    }
+  }
+  const page = await publicPage(base + '/releases/' + (tag ? 'tag/' + tag : 'latest'))
+  const current = new URL(page.url)
+  const marker = '/releases/tag/'
+  if (!current.pathname.includes(marker)) throw new Error('Missing release tag')
+  const [root, version] = current.pathname.split(marker)
+  let body = ''
+  const parser = new HTMLRewriter().on('div[data-test-selector="body-content"]', {
+    text(chunk) { body += chunk.text }
+  })
+  await parser.transform(page).arrayBuffer()
+  const fragment = await publicPage(root.slice(1) + '/releases/expanded_assets/' + version)
+  const assets = []
+  const links = new HTMLRewriter().on('a[href]', {
+    element(el) {
+      const file = new URL(el.getAttribute('href'), current)
+      if (file.origin !== current.origin || !file.pathname.startsWith(root + '/releases/download/')) return
+      const name = decodeURIComponent(file.pathname.split('/').pop())
+      assets.push({ name, size: null, browser_download_url: file.href })
+    }
+  })
+  await links.transform(fragment).arrayBuffer()
+  return { tag_name: decodeURIComponent(version), assets, body: body.trim() }
+}
+
 async function metadata(path, ctx) {
   const url = 'https://api.github.com/repos/' + path
   const cache = globalThis.caches?.default
@@ -15,14 +71,20 @@ async function metadata(path, ctx) {
       headers: { 'User-Agent': 'better-github-api', Accept: 'application/vnd.github+json' },
       signal: AbortSignal.timeout(10000)
     })
-    if (!response.ok) {
+    let data
+    if (response.ok) {
+      data = await response.json()
+    } else if (response.status === 403 && response.headers.get('x-ratelimit-remaining') === '0') {
+      data = await fromPage(path).catch(() => null)
+    }
+    if (!data) {
       const result = error('GitHub HTTP ' + response.status, response.status)
       for (const field of ['retry-after', 'x-ratelimit-reset']) {
         if (response.headers.has(field)) result.headers.set(field, response.headers.get(field))
       }
       return result
     }
-    const data = await response.json()
+
     if (cache) {
       const entry = Response.json(data, { headers: { 'Cache-Control': 'public, max-age=300' } })
       ctx.waitUntil(cache.put(key, entry).catch(() => {}))
@@ -57,7 +119,11 @@ async function repository(base, parts, ctx) {
   const source = 'https://github.com/' + base + '/archive/refs/tags/' + encodeURIComponent(version) + '.zip'
   if (action === 'version') return new Response(version, { headers })
   if (action === 'source') return Response.redirect(source)
-  const files = assets.map(({ name, size, browser_download_url }) => ({ name, size, browser_download_url }))
+  const files = assets.map(({ name, size, browser_download_url }) => {
+    const file = { name, size, browser_download_url }
+    if (ctx.mirror) file.mirror_url = ctx.origin + new URL(browser_download_url).pathname
+    return file
+  })
   if (action === 'info') return json({ version, source, assets: files, log })
   if (action === 'assets') return json(files)
   const [, include, exclude, start, end] = action.split('&')
