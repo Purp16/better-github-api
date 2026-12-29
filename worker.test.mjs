@@ -30,7 +30,7 @@ test('上游错误可重试，非法路径不回源', async t => {
   assert.equal((await get('info')).status, 429)
   assert.equal((await get('info')).status, 429)
   assert.equal((await get('latest/foo')).status, 400)
-  assert.equal(upstream.mock.callCount(), 2)
+  assert.equal(upstream.mock.callCount(), 4)
 })
 
 test('镜像下载保留 Range、响应状态和文件内容', async t => {
@@ -75,4 +75,64 @@ test('REST 匿名额度耗尽时保留公开仓库和 Release 页面确认的 40
   assert.equal((await get('missing-tag/info')).status, 404)
   assert.equal(upstream.mock.calls[1].arguments[0], 'https://github.com/cli/cli')
   assert.equal(upstream.mock.calls[3].arguments[0], 'https://github.com/cli/cli/releases/tag/missing-tag')
+})
+
+const credentials = { GITHUB_TOKENS: JSON.stringify(['github_pat_TEST_FIRST', 'github_pat_TEST_SECOND']) }
+const authenticatedGet = (path, env = credentials) => worker.fetch(new Request(base + path), env, { waitUntil() {} })
+
+test('认证元数据轮换细粒度 Token，拒绝私有仓库和草稿 Release', async t => {
+  let visibility = 'public'
+  let draft = false
+  const upstream = t.mock.method(globalThis, 'fetch', async url => {
+    if (url.includes('/releases/')) return Response.json({ tag_name: 'v1', assets, draft })
+    return Response.json({ full_name: 'cli/cli', visibility })
+  })
+  assert.equal((await authenticatedGet('meta')).status, 200)
+  assert.equal((await authenticatedGet('meta')).status, 200)
+  const first = upstream.mock.calls[0].arguments[1].headers.Authorization
+  const second = upstream.mock.calls[1].arguments[1].headers.Authorization
+  assert.notEqual(first, second)
+  assert.ok(first.startsWith('Bearer github_pat_TEST_'))
+  assert.ok(second.startsWith('Bearer github_pat_TEST_'))
+  assert.equal((await authenticatedGet('v1/info')).status, 200)
+  assert.equal(upstream.mock.calls[2].arguments[1].headers.Authorization, upstream.mock.calls[3].arguments[1].headers.Authorization)
+  draft = true
+  assert.equal((await authenticatedGet('draft/info')).status, 404)
+  visibility = 'private'
+  assert.equal((await authenticatedGet('meta')).status, 404)
+  assert.equal((await authenticatedGet('v1/info')).status, 404)
+  assert.equal(upstream.mock.callCount(), 8)
+})
+
+test('认证请求只向 GitHub API 域发送 Token', async t => {
+  const upstream = t.mock.method(globalThis, 'fetch', async () => new Response(null, {
+    status: 301, headers: { Location: 'https://example.org/repository' }
+  }))
+  assert.equal((await authenticatedGet('meta')).status, 502)
+  assert.equal(upstream.mock.callCount(), 1)
+  assert.equal(upstream.mock.calls[0].arguments[1].redirect, 'manual')
+})
+
+test('限流时跳过认证 REST，退避期结束后恢复', async t => {
+  let now = 1000000
+  t.mock.method(Date, 'now', () => now)
+  let apiCalls = 0
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.startsWith('https://api.github.com/')) {
+      ++apiCalls
+      if (apiCalls === 1) return new Response(null, { status: 429, headers: { 'Retry-After': '120' } })
+      return Response.json({ full_name: 'cli/cli', visibility: 'public' })
+    }
+    assert.equal(options.headers.Authorization, undefined)
+    const miss = new Response(null, { status: 404 })
+    Object.defineProperty(miss, 'url', { value: url })
+    return miss
+  })
+  assert.equal((await authenticatedGet('meta')).status, 404)
+  now += 90000
+  assert.equal((await authenticatedGet('meta')).status, 404)
+  assert.equal(apiCalls, 1)
+  now += 31000
+  assert.equal((await authenticatedGet('meta')).status, 200)
+  assert.equal(apiCalls, 2)
 })

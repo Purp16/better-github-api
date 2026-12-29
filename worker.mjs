@@ -62,6 +62,84 @@ async function fromPage(path) {
   return { tag_name: decodeURIComponent(version), assets, body: body.trim() }
 }
 
+const apiOrigin = 'https://api.github.com'
+let tokenOffset = Math.floor(Math.random() * 10000)
+let apiBlockedUntil = 0
+
+function selectToken(secret) {
+  try {
+    const list = JSON.parse(secret)
+    if (!Array.isArray(list)) return undefined
+    const tokens = [...new Set(list.filter(token => typeof token === 'string' && /^github_pat_[a-zA-Z0-9_]+$/.test(token)))]
+    if (tokens.length) return tokens[tokenOffset++ % tokens.length]
+  } catch {
+    // A missing or malformed secret leaves anonymous access enabled.
+  }
+}
+
+async function githubRest(path, token) {
+  let url = apiOrigin + '/repos/' + path
+  const auth = token ? { Authorization: 'Bearer ' + token } : {}
+  const options = {
+    headers: { 'User-Agent': 'better-github-api', Accept: 'application/vnd.github+json', ...auth },
+    signal: AbortSignal.timeout(10000),
+    redirect: 'manual'
+  }
+  for (let hop = 0; hop < 4; hop++) {
+    const response = await fetch(url, options)
+    const location = response.headers.get('location')
+    if (response.status < 300 || response.status > 399 || !location) {
+      if (token && limited(response)) apiBlockedUntil = Math.max(apiBlockedUntil, retryAt(response))
+      return response
+    }
+    const next = new URL(location, url)
+    if (next.origin !== apiOrigin) break
+    url = next.href
+  }
+  return new Response(null, { status: 502 })
+}
+
+function limited(response) {
+  return response.status === 429 || (response.status === 403 && (
+    response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after')
+  ))
+}
+
+function retryAt(response) {
+  const now = Date.now()
+  const retry = response.headers.get('retry-after')
+  const reset = response.headers.get('x-ratelimit-remaining') === '0'
+    ? Number(response.headers.get('x-ratelimit-reset')) * 1000 : 0
+  const delay = retry === null ? 0 : (/^[0-9]+$/.test(retry) ? now + Number(retry) * 1000 : Date.parse(retry))
+  return Math.max(now + 60000, reset || 0, delay || 0)
+}
+
+async function fetchMetadata(path, secret) {
+  const token = selectToken(secret)
+  if (token && Date.now() < apiBlockedUntil) {
+    return new Response(null, {
+      status: 429, headers: { 'retry-after': String(Math.ceil((apiBlockedUntil - Date.now()) / 1000)) }
+    })
+  }
+
+  const [owner, name, namespace] = path.split('/')
+  const release = namespace === 'releases'
+  if (token && release) {
+    const repo = await githubRest(owner + '/' + name, token)
+    if (!repo.ok) return repo
+    const { visibility } = await repo.json()
+    if (visibility !== 'public') return new Response(null, { status: 404 })
+  }
+
+  const response = await githubRest(path, token)
+  if (!response.ok || !token) return response
+  const data = await response.json()
+  if (release ? data.draft !== false : data.visibility !== 'public') {
+    return new Response(null, { status: 404 })
+  }
+  return Response.json(data)
+}
+
 async function metadata(path, ctx) {
   const url = 'https://api.github.com/repos/' + path
   const cache = globalThis.caches?.default
@@ -70,14 +148,12 @@ async function metadata(path, ctx) {
   if (hit) return hit.json()
   if (pending.has(url)) return pending.get(url).then(value => value instanceof Response ? value.clone() : value)
   const task = (async () => {
-    const response = await fetch(url, {
-      headers: { 'User-Agent': 'better-github-api', Accept: 'application/vnd.github+json' },
-      signal: AbortSignal.timeout(10000)
-    })
+    const response = await fetchMetadata(path, ctx.tokens)
+    const throttled = limited(response)
     let data
     if (response.ok) {
       data = await response.json()
-    } else if (response.status === 403 && response.headers.get('x-ratelimit-remaining') === '0') {
+    } else if (throttled || (ctx.tokens && [401, 403].includes(response.status))) {
       data = await fromPage(path).catch(() => null)
     }
     if (!data) {
@@ -178,7 +254,7 @@ export default {
     const valid = value => /^[a-zA-Z0-9_.-]+$/.test(value || '') && value !== '.' && value !== '..'
     try {
       if (prefix === 'repo' && valid(owner) && valid(repo)) {
-        return await repository(owner + '/' + repo, parts.map(decodeURIComponent), { origin: url.origin, mirror: env.RELEASE_MIRROR === '1', waitUntil: task => ctx.waitUntil(task) })
+        return await repository(owner + '/' + repo, parts.map(decodeURIComponent), { origin: url.origin, tokens: env.GITHUB_TOKENS, mirror: env.RELEASE_MIRROR === '1', waitUntil: task => ctx.waitUntil(task) })
       }
       if (valid(prefix) && valid(owner) && repo === 'releases') return await mirror(request, url)
       return error('Unknown route', 404)

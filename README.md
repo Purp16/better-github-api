@@ -1,6 +1,6 @@
 # better-github-api
 
-在 Cloudflare Workers 上查询公开 GitHub 仓库和 Release，并通过同域链接下载发行附件。生产实例运行在 [api.okk.cool](https://api.okk.cool)。可用 Workers Free 和 Cache API 部署，无需 GitHub Token、KV 或 R2。
+在 Cloudflare Workers 上查询公开 GitHub 仓库和 Release，并通过同域链接下载发行附件。生产实例运行在 [api.okk.cool](https://api.okk.cool)。可用 Workers Free 和 Cache API 部署。GitHub Token 可选，无需 KV 或 R2。
 
 ## 在线接口
 
@@ -56,6 +56,39 @@ curl -sS -w '\nHTTP %{http_code}\n' "$hlae/no-such-release-20261229/info"
 ## 缓存和响应
 
 成功的 API 元数据在当前边缘节点缓存 300 秒，同一 Worker 实例会合并相同的并发请求。附件由 GitHub 流式回源。GitHub 匿名 API 额度按出口 IP 共享，额度耗尽时会尝试读取 GitHub 公开页面。回退数据的 `updated_at` 与 `size` 可能是 `null`，`log` 为发布说明的纯文本。若公开页面确认仓库或 Release 不可访问，API 返回 404。回退也不可用时，会返回 GitHub API 的错误状态（如 403 或 429）。
+
+## GitHub 认证和额度
+
+匿名 GitHub REST API 的主额度为每个出口 IP 每小时 60 次。Cloudflare Workers 的出口额度可能被其他流量用完。可先用现有的 300 秒缓存和公开页面回退。需要较稳定的 REST 数据时，给 Worker 配置专用的细粒度个人访问令牌（fine-grained PAT）。GitHub 的认证主额度通常为每个账号每小时 5,000 次，适用 GitHub 的其他限流规则。同一账号的多个 PAT 共用额度。[GitHub REST API 限额](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)
+
+### 获取只读 Token
+
+1. 打开 GitHub 的 **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**。填写名称（例如 api.okk.cool），选个人账号作为 **Resource owner**，设定过期时间。[创建 fine-grained Token](https://github.com/settings/personal-access-tokens/new)
+2. **Repository access** 选 **Public Repositories (read-only)**，保留默认权限。此服务只读取公开仓库和已发布的 Release，无需授予私有仓库、写入或组织权限。[GitHub Token 权限说明](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#creating-a-fine-grained-personal-access-token)
+3. 点击 **Generate token** 后复制 `github_pat_` 开头的值，直接存入 Cloudflare Secret。GitHub 只显示一次完整值。
+
+### 配置列表和换发
+
+在仓库目录执行以下命令，按提示粘贴一行 JSON 数组。也可在 Cloudflare 控制台的 **Workers & Pages → better-github-api-v2 → Settings → Variables and Secrets** 中添加名为 `GITHUB_TOKENS` 的 **Secret**。将示例值换成实际 Token。[Cloudflare Workers Secrets](https://developers.cloudflare.com/workers/configuration/secrets/)
+
+~~~sh
+npx wrangler@4 secret put GITHUB_TOKENS --env production
+~~~
+
+~~~json
+["github_pat_REPLACE_WITH_FIRST_TOKEN", "github_pat_REPLACE_WITH_SECOND_TOKEN"]
+~~~
+
+一个 Token 就可以起步，仍使用数组格式。列表配置两个时，Worker 在缓存未命中且需要访问 REST 的查询之间轮换，便于在到期前换发。换发时先把新 Token 加到列表，验证后将旧 Token 从同一 Secret 移除，再到 GitHub 撤销旧 Token。同账号列表共享 GitHub 配额。认证的 Release 查询在缓存未命中时会额外检查仓库可见性。收到限流时 Worker 实例按 GitHub 返回的时间退避，并尝试公开页面回退。
+
+Cloudflare 部署 Secret 后，新版本的缓存未命中请求即可使用它。可用下列命令核对生产环境的 Secret 名称，再用近期未查询过的公开仓库检查响应。`updated_at` 或附件的 `size` 为非空值时，表示该条数据来自 REST API（也可能命中已有 REST 缓存）。令牌只在 Worker 端发送给 `api.github.com`，请把令牌值留在 Secret 中。
+
+~~~sh
+npx wrangler@4 secret list --env production
+curl -fsS 'https://api.okk.cool/repo/cli/cli/meta'
+~~~
+
+对于主要查固定一批仓库的场景，可以定时刷新并缓存查询结果，减少每次请求回源。若需要和个人账号分开的应用额度，GitHub 也支持用 OAuth App 的客户端凭据读取公开数据，通常每个应用每小时 5,000 次。当前 Worker 的 `GITHUB_TOKENS` 接收 fine-grained PAT。[GitHub OAuth App 额度说明](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#primary-rate-limit-for-oauth-apps)
 
 ## 本地运行和部署
 
